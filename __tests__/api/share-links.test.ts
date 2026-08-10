@@ -230,7 +230,11 @@ describe('Share-link API routes', () => {
       const response = await createShareLink(
         createJsonRequest('http://localhost/api/share-links', {
           method: 'POST',
-          headers: { authorization: 'Bearer token' },
+          headers: {
+            authorization: 'Bearer token',
+            'x-forwarded-host': 'encodexdrive.com',
+            'x-forwarded-proto': 'https',
+          },
           body: JSON.stringify({
             fileId: 'file-1',
             expiresAt: '2099-01-01T00:00:00.000Z',
@@ -247,7 +251,36 @@ describe('Share-link API routes', () => {
         fileId: 'file-1',
       });
       expect(body.data.token).toBeTruthy();
-      expect(body.data.shareUrl).toContain(`/share/${body.data.token}`);
+      expect(body.data.shareUrl).toBe(`https://encodexdrive.com/share/${body.data.token}`);
+    });
+
+    it('falls back to the request origin without trusted proxy headers', async () => {
+      mockAuthenticatedEmail('owner@example.com');
+      prisma.file.findFirst.mockResolvedValue({ id: 'file-1', isFolder: false });
+      prisma.shareLink.findUnique.mockResolvedValue(null);
+      prisma.shareLink.create.mockImplementation(async ({ data }) => ({
+        id: 'link-1',
+        fileId: data.fileId,
+        token: data.token,
+        expiresAt: data.expiresAt,
+        revokedAt: null,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      }));
+
+      const response = await createShareLink(
+        createJsonRequest('http://localhost/api/share-links', {
+          method: 'POST',
+          headers: { authorization: 'Bearer token' },
+          body: JSON.stringify({
+            fileId: 'file-1',
+            expiresAt: '2099-01-01T00:00:00.000Z',
+          }),
+        }),
+      );
+      const body = await response.json();
+
+      expect(response.status).toBe(200);
+      expect(body.data.shareUrl).toBe(`http://localhost/share/${body.data.token}`);
     });
   });
 

@@ -5,6 +5,34 @@ import { getUserEmailFromToken } from '@/lib/auth';
 
 const createToken = (): string => crypto.randomBytes(24).toString('base64url');
 
+const getPublicOrigin = (req: NextRequest): string => {
+  const forwardedProto = req.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  const forwardedHost = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+
+  if ((forwardedProto === 'http' || forwardedProto === 'https') && forwardedHost) {
+    try {
+      const forwardedUrl = new URL(`${forwardedProto}://${forwardedHost}`);
+      if (
+        !forwardedUrl.username &&
+        !forwardedUrl.password &&
+        forwardedUrl.pathname === '/' &&
+        !forwardedUrl.search &&
+        !forwardedUrl.hash
+      ) {
+        return forwardedUrl.origin;
+      }
+    } catch {
+      // Fall back to Next.js' request origin for malformed proxy headers.
+    }
+  }
+
+  return req.nextUrl.origin;
+};
+
 export async function GET(req: NextRequest) {
   try {
     const token = req.headers.get('authorization')?.replace('Bearer ', '');
@@ -155,7 +183,7 @@ export async function POST(req: NextRequest) {
       success: true,
       data: {
         ...created,
-        shareUrl: `${req.nextUrl.origin}/share/${created.token}`,
+        shareUrl: `${getPublicOrigin(req)}/share/${created.token}`,
       },
     });
   } catch {
