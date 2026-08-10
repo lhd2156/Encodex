@@ -36,6 +36,7 @@ test.describe('Share-link flows', () => {
     const shareUrl = shareText?.match(/https?:\/\/\S+/)?.[0];
 
     expect(shareUrl).toBeTruthy();
+    expect(new URL(shareUrl!).origin).toBe(new URL(page.url()).origin);
     await page.goto(shareUrl!);
 
     await expect(page.getByRole('heading', { name: 'Shared file' })).toBeVisible();
