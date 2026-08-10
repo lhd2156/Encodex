@@ -75,8 +75,9 @@ http://<ElasticIp>/login
 After the HTTP replica is healthy:
 
 1. Change the Namecheap root `A` record (`@`) to the stack's `ElasticIp` output.
-2. Wait until `encodexdrive.com` resolves to the new address.
-3. Through SSM, switch Caddy to its production configuration:
+2. Change the Namecheap `www` `A` record to the same `ElasticIp` output.
+3. Wait until both domains resolve to the new address.
+4. Through SSM, switch Caddy to its production configuration:
 
 ```bash
 sudo ln -sfn /etc/caddy/Caddyfile.production /etc/caddy/Caddyfile
@@ -84,9 +85,9 @@ sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-4. Verify `https://encodexdrive.com/login` and an authenticated database-backed
+5. Verify both HTTPS hostnames and an authenticated database-backed
    API request.
-5. Keep the old EC2 instance running for a rollback window.
+6. Keep the old EC2 instance running for a rollback window.
 
 The old AWS credentials and SSH GitHub secrets should only be removed after the
 new deployment and DNS cutover have been stable.

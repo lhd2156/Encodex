@@ -254,6 +254,11 @@ Resources:
             encode zstd gzip
             reverse_proxy 127.0.0.1:30180
           }
+
+          www.${DomainName} {
+            encode zstd gzip
+            reverse_proxy 127.0.0.1:30180
+          }
           CADDY_PRODUCTION
 
           chown root:caddy /etc/caddy/Caddyfile.pre-dns /etc/caddy/Caddyfile.production
