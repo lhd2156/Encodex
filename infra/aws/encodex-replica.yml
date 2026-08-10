@@ -1,0 +1,459 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Cost-equivalent Encodex replica: one Ubuntu EC2 host running k3s and Caddy,
+  ECR, GitHub Actions OIDC, SSM deployment, and a stable Elastic IP.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Default VPC in us-east-2.
+
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet in us-east-2c.
+
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Default: ami-0503ed50b531cc445
+    Description: Canonical Ubuntu 22.04 amd64 AMI used by the current Encodex host.
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues:
+      - t3.small
+
+  K3sVersion:
+    Type: String
+    Default: v1.36.3+k3s1
+
+  DomainName:
+    Type: String
+    Default: encodexdrive.com
+
+  GitHubOwner:
+    Type: String
+    Default: lhd2156
+
+  GitHubRepository:
+    Type: String
+    Default: Encodex
+
+  GitHubBootstrapBranch:
+    Type: String
+    Default: App/aws-replica
+    Description: Temporary branch permitted to run the initial deployment.
+
+Resources:
+  EncodexRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: encodex
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      Tags:
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EncodexSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP and HTTPS for Encodex; administration uses SSM.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP and ACME validation
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Package installation, SSM, ECR, and Railway PostgreSQL
+      Tags:
+        - Key: Name
+          Value: encodex-web
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EncodexInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: encodex-instance
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: EncodexRuntimeAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrAuthorization
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullEncodexImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt EncodexRepository.Arn
+              - Sid: ReadRuntimeEnvironment
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/encodex/env
+              - Sid: SignalBootstrapCompletion
+                Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+      Tags:
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EncodexInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: encodex-instance
+      Roles:
+        - !Ref EncodexInstanceRole
+
+  EncodexInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT20M
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref EncodexInstanceProfile
+      Monitoring: false
+      CreditSpecification:
+        CPUCredits: unlimited
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        InstanceMetadataTags: enabled
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          AssociatePublicIpAddress: true
+          DeleteOnTermination: true
+          SubnetId: !Ref PublicSubnetId
+          GroupSet:
+            - !Ref EncodexSecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          umask 027
+
+          mkdir -p /var/lib/encodex
+          exec > >(tee -a /var/log/encodex-bootstrap.log | logger -t encodex-bootstrap -s 2>/dev/console) 2>&1
+
+          on_error() {
+            rc=$?
+            printf 'failed_at=%s exit_code=%s line=%s\n' "$(date -u +%FT%TZ)" "$rc" "$LINENO" > /var/lib/encodex/bootstrap.failed
+            if command -v aws >/dev/null 2>&1; then
+              aws cloudformation signal-resource \
+                --stack-name '${AWS::StackName}' \
+                --logical-resource-id EncodexInstance \
+                --unique-id "$(hostname)" \
+                --status FAILURE \
+                --region '${AWS::Region}' || true
+            fi
+            exit "$rc"
+          }
+          trap on_error ERR
+
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y \
+            apt-transport-https \
+            ca-certificates \
+            curl \
+            debian-archive-keyring \
+            debian-keyring \
+            gettext-base \
+            gnupg \
+            jq \
+            snapd \
+            unzip
+
+          if ! command -v aws >/dev/null 2>&1; then
+            curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            /tmp/aws/install --update
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+
+          if ! snap list amazon-ssm-agent >/dev/null 2>&1; then
+            snap install amazon-ssm-agent --classic
+          fi
+          systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
+
+          install -d -m 0755 /etc/rancher/k3s
+          cat > /etc/rancher/k3s/config.yaml <<'K3S_CONFIG'
+          write-kubeconfig-mode: "0600"
+          secrets-encryption: true
+          disable:
+            - traefik
+            - servicelb
+          K3S_CONFIG
+
+          curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${K3sVersion}' sh -
+
+          curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+          curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+            > /etc/apt/sources.list.d/caddy-stable.list
+          chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+          chmod o+r /etc/apt/sources.list.d/caddy-stable.list
+          apt-get update
+          apt-get install -y caddy
+
+          cat > /etc/caddy/Caddyfile.pre-dns <<'CADDY_PRE_DNS'
+          :80 {
+            encode zstd gzip
+            reverse_proxy 127.0.0.1:30180
+          }
+          CADDY_PRE_DNS
+
+          cat > /etc/caddy/Caddyfile.production <<'CADDY_PRODUCTION'
+          ${DomainName} {
+            encode zstd gzip
+            reverse_proxy 127.0.0.1:30180
+          }
+          CADDY_PRODUCTION
+
+          chown root:caddy /etc/caddy/Caddyfile.pre-dns /etc/caddy/Caddyfile.production
+          chmod 0640 /etc/caddy/Caddyfile.pre-dns /etc/caddy/Caddyfile.production
+          ln -sfn /etc/caddy/Caddyfile.pre-dns /etc/caddy/Caddyfile
+          caddy validate --config /etc/caddy/Caddyfile
+          systemctl enable caddy
+          systemctl restart caddy
+
+          cat > /usr/local/sbin/refresh-encodex-ecr-secret <<'REFRESH_SCRIPT'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          umask 077
+
+          region='${AWS::Region}'
+          account_id=$(aws sts get-caller-identity --query Account --output text)
+          registry=$account_id.dkr.ecr.$region.amazonaws.com
+          ecr_password=$(aws ecr get-login-password --region "$region")
+
+          /usr/local/bin/k3s kubectl create secret docker-registry ecr-secret \
+            --docker-server="$registry" \
+            --docker-username=AWS \
+            --docker-password="$ecr_password" \
+            --dry-run=client -o yaml \
+            | /usr/local/bin/k3s kubectl apply -f -
+
+          unset ecr_password
+          REFRESH_SCRIPT
+          chmod 0750 /usr/local/sbin/refresh-encodex-ecr-secret
+
+          cat > /etc/systemd/system/encodex-ecr-refresh.service <<'REFRESH_SERVICE'
+          [Unit]
+          Description=Refresh the Encodex ECR Kubernetes pull secret
+          After=k3s.service network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/refresh-encodex-ecr-secret
+          REFRESH_SERVICE
+
+          cat > /etc/systemd/system/encodex-ecr-refresh.timer <<'REFRESH_TIMER'
+          [Unit]
+          Description=Refresh the Encodex ECR pull secret every six hours
+
+          [Timer]
+          OnBootSec=2min
+          OnUnitActiveSec=6h
+          RandomizedDelaySec=5min
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+          REFRESH_TIMER
+
+          systemctl daemon-reload
+          systemctl enable --now encodex-ecr-refresh.timer
+
+          systemctl is-active --quiet k3s
+          systemctl is-active --quiet caddy
+          systemctl is-active --quiet snap.amazon-ssm-agent.amazon-ssm-agent.service
+          rm -f /var/lib/encodex/bootstrap.failed
+          touch /var/lib/encodex/bootstrap.ready
+          aws cloudformation signal-resource \
+            --stack-name '${AWS::StackName}' \
+            --logical-resource-id EncodexInstance \
+            --unique-id "$(hostname)" \
+            --status SUCCESS \
+            --region '${AWS::Region}'
+      Tags:
+        - Key: Name
+          Value: encodex
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EncodexElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: encodex
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  EncodexElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt EncodexElasticIp.AllocationId
+      InstanceId: !Ref EncodexInstance
+
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: encodex-github-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubOwner}/${GitHubRepository}:ref:refs/heads/main
+                  - !Sub repo:${GitHubOwner}/${GitHubRepository}:ref:refs/heads/${GitHubBootstrapBranch}
+      Policies:
+        - PolicyName: EncodexDeployment
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrAuthorization
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PushEncodexImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt EncodexRepository.Arn
+              - Sid: UpdateRuntimeEnvironment
+                Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/encodex/env
+              - Sid: RunDeployment
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${EncodexInstance}
+              - Sid: PollDeployment
+                Effect: Allow
+                Action: ssm:GetCommandInvocation
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: Encodex
+        - Key: ManagedBy
+          Value: CloudFormation
+
+Outputs:
+  AccountId:
+    Value: !Ref AWS::AccountId
+
+  AwsRegion:
+    Value: !Ref AWS::Region
+
+  EcrRepositoryName:
+    Value: !Ref EncodexRepository
+
+  EcrRepositoryUri:
+    Value: !GetAtt EncodexRepository.RepositoryUri
+
+  InstanceId:
+    Value: !Ref EncodexInstance
+
+  InstancePrivateIp:
+    Value: !GetAtt EncodexInstance.PrivateIp
+
+  ElasticIp:
+    Value: !Ref EncodexElasticIp
+
+  SecurityGroupId:
+    Value: !Ref EncodexSecurityGroup
+
+  GitHubDeployRoleArn:
+    Value: !GetAtt GitHubDeployRole.Arn
+
+  RuntimeParameterName:
+    Value: /encodex/env
+
+  PublicHttpUrl:
+    Value: !Sub http://${EncodexElasticIp}
+
+  ApplicationUrl:
+    Value: !Sub https://${DomainName}
+
+  NamecheapRootRecord:
+    Value: !Sub A @ ${EncodexElasticIp}

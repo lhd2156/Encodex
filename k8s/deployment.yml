@@ -19,7 +19,9 @@ spec:
         - name: ecr-secret
       containers:
         - name: encodex
-          image: 509194952795.dkr.ecr.us-east-2.amazonaws.com/encodex:latest
+          # The deployment workflow replaces this neutral image reference with
+          # the immutable ECR image URI for the target AWS account.
+          image: encodex:latest
           ports:
             - containerPort: 3000
           env:
