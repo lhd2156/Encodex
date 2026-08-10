@@ -60,8 +60,9 @@ or replacing their values.
 
 ## Deploy and validate before DNS
 
-The workflow builds the image, pushes it to the new ECR repository, stores
-`ENV_FILE` as the Standard SecureString `/encodex/env`, and deploys through SSM.
+The workflow builds the image, applies the checked-in Prisma migrations, pushes
+to the new ECR repository, stores the two runtime secrets as the Standard
+SecureString `/encodex/env`, and deploys through SSM.
 
 Before changing DNS, validate:
 

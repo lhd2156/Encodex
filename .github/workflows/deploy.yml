@@ -43,7 +43,7 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push image
+      - name: Build, migrate, and push image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
@@ -60,6 +60,17 @@ jobs:
             --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
             --tag "$ECR_REGISTRY/$ECR_REPOSITORY:latest" \
             .
+
+          docker build \
+            -f docker/Dockerfile \
+            --target deps \
+            --tag "encodex-migrations:$IMAGE_TAG" \
+            .
+
+          docker run --rm \
+            --env DATABASE_URL \
+            "encodex-migrations:$IMAGE_TAG" \
+            npx prisma migrate deploy
 
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
