@@ -176,7 +176,7 @@ jobs:
                 "/usr/local/bin/k3s kubectl apply -f \"$work_dir/deployment.yml\"",
                 "/usr/local/bin/k3s kubectl rollout restart deployment/encodex-app",
                 "/usr/local/bin/k3s kubectl rollout status deployment/encodex-app --timeout=180s",
-                "curl -fsS http://127.0.0.1:30180/login >/dev/null",
+                "for attempt in {1..15}; do if curl -fsS http://127.0.0.1:30180/login >/dev/null; then break; fi; if (( attempt == 15 )); then exit 1; fi; sleep 2; done",
                 "/usr/local/bin/k3s kubectl get deployment encodex-app -o jsonpath=\"{.spec.template.spec.containers[?(@.name==\\\"encodex\\\")].image}\"",
                 "printf \"\\n\"",
                 "ENCODEX_DEPLOY_SCRIPT"
