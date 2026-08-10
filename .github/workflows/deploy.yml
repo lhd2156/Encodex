@@ -152,7 +152,7 @@ jobs:
                 "trap cleanup EXIT",
                 "printf \"%s\" \"$DEPLOYMENT_B64\" | base64 --decode > \"$work_dir/deployment.yml\"",
                 "printf \"%s\" \"$SERVICE_B64\" | base64 --decode > \"$work_dir/service.yml\"",
-                "sed -i -E \"0,/^[[:space:]]*image:[[:space:]]*/s#^([[:space:]]*image:[[:space:]]*).*$#\\1$IMAGE_URI#\" \"$work_dir/deployment.yml\"",
+                "sed -i -E \"0,/^[[:space:]]*image:[[:space:]]*/s#^([[:space:]]*image:[[:space:]]*).*\\$#\\1$IMAGE_URI#\" \"$work_dir/deployment.yml\"",
                 "aws ssm get-parameter --region \"$AWS_REGION\" --name \"$ENV_PARAMETER_NAME\" --with-decryption --output json | jq -er \".Parameter.Value\" > \"$work_dir/app.env\"",
                 "sed -i \"s/\\r$//\" \"$work_dir/app.env\"",
                 "grep -qE \"^DATABASE_URL=.+$\" \"$work_dir/app.env\"",
